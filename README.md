@@ -1,210 +1,163 @@
-# Lab 7 — VetClinic: Action Text & Active Storage
+# Lab 9 — VetClinic: Authorization with Pundit
 
 ## Objective
 
-In this lab, you will enrich the VetClinic application with two Rails frameworks built on top of Active Record:
+Build on the authentication you added in Lab 8 by introducing **authorization** — deciding *what* each signed-in user is allowed to do — using **Pundit**, a small but widely adopted authorization library in the Rails ecosystem.
 
-- **Active Storage**, to attach a profile photo to each Pet and display it across the application.
-- **Action Text**, to let veterinarians write rich, formatted clinical notes for each Treatment (headings, bold/italic, lists, links).
+By the end of this lab, the same VetClinic action will succeed or fail depending on the role and identity of the signed-in user: an admin can do everything, a vet can manage only their own appointments and treatments, and an owner-role user can only see and manage their own owner record, pets, and appointments.
 
-Action Text was covered in class — this lab will only sketch what to do with it. Active Storage was only briefly mentioned, so the Active Storage sections walk you through the framework in more detail.
-
-By the end of this lab, owners will recognize their pets at a glance from a thumbnail in the index, and treatments will carry properly formatted clinical notes instead of plain-text strings.
+The lab is intentionally lighter on step-by-step instructions than the procedural labs (5–7). Pundit is tiny — its README is short enough that you can read it end-to-end in one sitting — and a large part of using it well is internalizing how policies, scopes, and the controller helpers fit together. Plan on reading the README before writing code.
 
 ## Reference Material
 
-Both frameworks are documented in the official Rails guides. You should keep these open in a tab as you work:
+Your primary references for this lab live in the Pundit repository on GitHub:
 
-- **Active Storage Overview** — <https://guides.rubyonrails.org/active_storage_overview.html>
-- **Action Text Overview** — <https://guides.rubyonrails.org/action_text_overview.html>
-- **Form Helpers — Uploading Files** — <https://guides.rubyonrails.org/form_helpers.html#uploading-files>
+- **Pundit README** — <https://github.com/varvet/pundit>
+- **Pundit Wiki** — <https://github.com/varvet/pundit/wiki>
 
-Specific subsections of each guide are linked from the relevant instruction below.
+The README in particular covers everything you need for this lab: installation, the structure of a policy, the `Scope` inner class, controller helpers (`authorize`, `policy_scope`), the `verify_authorized` / `verify_policy_scoped` after-actions, headless policies, permitted-attributes, view helpers, and rescuing `Pundit::NotAuthorizedError`. Treat it as required reading.
+
+Supporting Rails documentation:
+
+- **Active Record Associations — `belongs_to`** — <https://guides.rubyonrails.org/association_basics.html#the-belongs-to-association>
+- **Action Controller Overview — Rescue** — <https://guides.rubyonrails.org/action_controller_overview.html#rescue>
 
 ## Setup
 
-In this lab you will continue working on the VetClinic application you built in Lab 6, but you must submit it in a **new repository**. Your Lab 6 repository will not be reviewed for this lab.
+In this lab you will continue working on the VetClinic application you built in Lab 8, but you must submit it in a **new repository**. Your Lab 8 repository will not be reviewed for this lab.
 
 1. **Create a new, empty repository** on GitHub (no README, no .gitignore, no license — completely empty). Make sure it is **public** so the teaching assistant can review it.
 
-2. In your local `vet_clinic` project from Lab 6, add the new repository as a remote and push your code:
+2. In your local `vet_clinic` project from Lab 8, add the new repository as a remote and push your code:
 
 ```bash
 cd vet_clinic
-git remote add lab7 <your-new-repo-url>
-git push -u lab7 main
+git remote add lab9 <your-new-repo-url>
+git push -u lab9 main
 ```
 
 3. Verify on GitHub that your code is now in the new repository.
 
-4. From now on, push your Lab 7 work to this new remote:
+4. From now on, push your Lab 9 work to this new remote:
 
 ```bash
-git push lab7 main
+git push lab9 main
 ```
 
 5. **Submit the link to your new repository on Canvas.**
 
-## Part A — Active Storage (guided)
+## Requirements
 
-### A.1. What Active Storage Is
+The application must satisfy every requirement below. The Pundit README is enough to fulfill all of them; you should not need to copy-paste from blog posts or tutorials.
 
-Active Storage is the Rails framework for handling file uploads. It separates **the file metadata** (filename, content type, byte size, checksum) from **the file bytes** themselves.
+### User registration
 
-- The metadata lives in two database tables that Rails creates for you: `active_storage_blobs` (one row per uploaded file) and `active_storage_attachments` (a polymorphic join row that links a blob to a record in your domain — e.g., a particular Pet).
-- The bytes live in a configurable **service**: local disk in development and tests, and typically a cloud bucket (S3, GCS, Azure) in production. The service is configured in `config/storage.yml` and selected per environment in `config/environments/*.rb`. For this lab, the default `local` service is fine.
+Authorization assumes every signed-in `User` is linked to an `Owner` or a `Vet` (or is an admin). Open self-registration would create orphan users with role `:owner` but no `Owner` record, breaking every policy that scopes by `current_user`'s associated record.
 
-This separation is what lets you, for example, replace a Pet's photo without touching the Pet row itself: a new blob is created, the attachment row is repointed at it, and the old blob can be discarded later. It's also why you must run a migration to add the Active Storage tables before using the framework.
+- Remove `:registerable` from the `User` model so that Devise no longer exposes the sign-up flow. The route `/users/sign_up` must no longer exist; any link to it (in views, the navbar, or the landing page) must be removed.
+- The only way to create users is via seeds or the Rails console. Lab 9 does not require an admin UI for user management.
+- The sign-in flow from Lab 8 is unaffected and remains the entry point for every role.
 
-Read the *What is Active Storage?* and *Setup* sections of the guide before continuing — they are short and the rest of this part will make much more sense afterwards:
+### Linking User accounts to Owner and Vet records
 
-- <https://guides.rubyonrails.org/active_storage_overview.html#what-is-active-storage-questionmark>
-- <https://guides.rubyonrails.org/active_storage_overview.html#setup>
+Lab 8 stored a `role` on `User` but did not connect a `User` to the `Owner` or `Vet` record they represent in the business domain. Authorization in this lab is built around that connection, so you must introduce it.
 
-### A.2. Install Active Storage
+- `Owner` gains a `user` reference. Each owner row is associated with **at most one** `User` (the human who logs in to manage that owner's pets and appointments). The reference is optional at the database level so that owners can exist without a registered account if needed, but every seeded owner used for grading must be linked to a `User` with role `:owner`.
+- `Vet` gains a `user` reference, on the same terms — optional in the database, populated for every seeded vet, pointing at a `User` with role `:vet`.
+- A `User` of role `:admin` is **not** linked to any `Owner` or `Vet` record.
+- Updating the seeds: `bin/rails db:drop db:create db:migrate db:seed` on a fresh database must produce a consistent dataset where the seeded `:owner` user owns at least one seeded `Owner` (with pets and appointments), and the seeded `:vet` user is assigned to at least one seeded `Vet` (with appointments and treatments). Documented credentials in the README must still let the TA sign in as each role.
 
-Run the installer. It generates a migration that creates the three Active Storage tables (`active_storage_blobs`, `active_storage_attachments`, and `active_storage_variant_records`) and then migrate your database:
+### Pundit installation and infrastructure
 
-```bash
-bin/rails active_storage:install
-bin/rails db:migrate
-```
+- Pundit is installed via Bundler, included in `ApplicationController`, and its generator has been run so that `ApplicationPolicy` and `ApplicationPolicy::Scope` exist as base classes.
+- `ApplicationController` configures Pundit so that:
+  - Every non-`index` action in every resource controller calls `authorize` exactly once. Forgetting to call it must raise.
+  - Every `index` action calls `policy_scope` exactly once. Forgetting to call it must raise.
+  - Public actions that are intentionally outside authorization (the application's root page) opt out cleanly, not by deleting the enforcement.
+- A `Pundit::NotAuthorizedError` raised anywhere in the application is rescued at the controller level. The user is redirected to a safe page (root or the referrer) and a flash message — using the existing flash partial from Lab 5 — explains that the action was not permitted. The application must **never** show a raw exception page to a signed-in user who clicks a forbidden link.
 
-Active Storage variants (resized versions of an image) are produced on the fly by an image processor on your machine. Rails 8 uses **libvips** by default. Install it if you do not already have it:
+### Policy classes
 
-- Arch: `sudo pacman -S libvips`
-- macOS (Homebrew): `brew install vips`
-- Debian/Ubuntu: `sudo apt install libvips`
+There is one policy class per resource: `OwnerPolicy`, `PetPolicy`, `VetPolicy`, `AppointmentPolicy`, `TreatmentPolicy`. Each policy:
 
-Confirm that the `image_processing` gem is in your `Gemfile` (it should already be there from `rails new`). If not, add it and `bundle install`.
+- Inherits from `ApplicationPolicy`.
+- Defines, at minimum, the predicate methods used by its controller. You may rely on `ApplicationPolicy`'s defaults where the behavior is the same.
+- Defines a `Scope` inner class inheriting from `ApplicationPolicy::Scope` and overriding `resolve` whenever its controller exposes an `index` action. The scope must return only the records the current user is allowed to list. `TreatmentPolicy` does not need a `Scope` — `TreatmentsController` from Lab 6 has no `index` action.
 
-### A.3. Attach a Photo to Pet
+### Authorization rules
 
-Declare on the `Pet` model that each pet may have **at most one** attached photo. Active Storage exposes two macros for this kind of declaration: one for "exactly zero or one attached file per record", another for "any number of attached files per record". Pick the appropriate one — read the *Attaching Files to Records* section of the guide if you are unsure:
+Implement exactly the matrix below. Where a role is missing for an action, the action must be forbidden.
 
-<https://guides.rubyonrails.org/active_storage_overview.html#attaching-files-to-records>
+**Admin (`role: :admin`)**
 
-The attachment must be **optional**: a pet without a photo should still save successfully.
+- Full CRUD on every resource (`Owner`, `Pet`, `Vet`, `Appointment`, `Treatment`). `policy_scope` returns every record.
 
-### A.4. Validate the Photo
+**Vet (`role: :vet`)**
 
-When a photo *is* attached, you want it to be a real, reasonably-sized image — not, say, a 2 GB ZIP file that someone renamed to `dog.png`.
+- `Owner`, `Pet`: read-only access to every record. `index` lists all; `show` succeeds for any record. No `create`, `update`, or `destroy`.
+- `Vet`: read-only access to every vet record. The signed-in vet may additionally `edit` and `update` **their own** `Vet` row (the one whose `user_id` matches `current_user.id`). No `create` or `destroy` for any vet.
+- `Appointment`: may `index` (scoped to appointments assigned to them), `show` appointments where they are the assigned vet, and `create`/`update`/`destroy` only those same appointments.
+- `Treatment`: may `create`/`update`/`destroy` treatments only when the treatment's appointment is assigned to them. (No `index?`/`show?` predicates — `TreatmentsController` exposes neither action.)
 
-Active Storage does not provide a `validates :photo, content_type: ..., size: ...` macro out of the box. Instead, you write a regular `validate :method_name` and inspect the attachment yourself.
+**Owner (`role: :owner`)**
 
-The relevant section of the guide is *Validating Attachments*: <https://guides.rubyonrails.org/active_storage_overview.html#validating-attachments>.
+- `Owner`: may `show`, `edit`, and `update` **their own** owner record (the one whose `user_id` matches `current_user.id`). `OwnerPolicy::Scope#resolve` returns only that single record. No `create` or `destroy`, including on their own record.
+- `Pet`: may `index` (scoped to their own pets), `show`/`edit`/`update`/`destroy` their own pets, and `create` a new pet under their own owner record. They must not be able to assign a pet to a different owner — this must be enforced through permitted attributes, not only at the UI level.
+- `Vet`: may `index` and `show` any vet (so they can pick a vet when booking). No `create`, `update`, or `destroy`.
+- `Appointment`: may `index` (scoped to appointments whose pet's owner is them), `show` their own appointments, and `create`/`update`/`destroy` appointments for their own pets only. Reassigning an appointment to a pet that does not belong to them must be rejected through permitted attributes.
+- `Treatment`: may view treatments only via the appointment's show page (gated by `AppointmentPolicy#show?`). They may not `create`, `update`, or `destroy` treatments.
 
-Things you should know to write this validation:
+### Controllers
 
-- `pet.photo.attached?` returns whether anything is currently attached. Your validation should return early when nothing is attached (the photo is optional).
-- An attached blob exposes `content_type` (a MIME type string like `"image/png"`) and `byte_size` (an integer). These are available *before* the upload completes and reach the service, because Rails reads them when the file is received.
-- `errors.add(:photo, "...")` adds a validation error scoped to the `:photo` attribute, which is what the Lab 6 `_error_messages` partial knows how to display.
+- Each resource controller calls `authorize` in every action except `index`, and `policy_scope(<Model>)` in `index`. The instance variable that `index` exposes to the view comes from `policy_scope`, not from `Model.all`.
+- Strong parameters in `Owner`, `Pet`, `Appointment`, and `Treatment` controllers use Pundit's `permitted_attributes` so that role-restricted foreign keys are silently dropped. At minimum: `pet[owner_id]` and `appointment[pet_id]` for owner-role users, `appointment[vet_id]` and `treatment[appointment_id]` for vet-role users. Admins keep the existing form selectors for these fields. Pundit's README covers the pattern in its *Strong parameters* section.
 
-Implement two checks inside your validation:
+### Views and navbar
 
-- The content type, when present, must be one of `image/jpeg`, `image/png`, or `image/webp`.
-- The byte size, when present, must be at most 5 megabytes (`5.megabytes`).
+Authorization must also drive the UI: a button the user cannot use should not be shown.
 
-### A.5. Photo in the Pet Form
+- "New pet", "Edit", "Destroy" controls on resource pages render only when the policy method for the current user returns true. Use Pundit's `policy(record)` view helper from the README, not custom role checks.
+- The navbar reflects the role. Admins see Owners, Pets, Vets, Appointments. Vets see the same four. Owners see a "My account" link to their own owner page, Pets, Vets, Appointments — never a link to `/owners`. Treatments are reached from an appointment's show page in every case. Do not show any user a link that will only redirect them with a flash error.
+- The flash partial from Lab 5 is used to display the "not authorized" message produced by your rescue handler.
 
-Update the Pet `_form.html.erb` partial so users can upload a photo. The relevant Rails guide section is *Form Helpers — Uploading Files*: <https://guides.rubyonrails.org/form_helpers.html#uploading-files>.
+### Seeds
 
-- Add a Bootstrap-styled file input bound to the `:photo` attribute. Hint: the form helper for file uploads is `file_field`. Style with `form-control` and wrap in the standard `mb-3` container.
-- On the **edit** form (i.e., when the pet record is persisted and already has a photo attached), display the current photo above the file input as a small thumbnail (around 100 px wide), with a label like "Current photo". You can use the `image_tag` helper directly with the attachment — Rails knows how to generate a signed URL for it (see *Linking to Files*: <https://guides.rubyonrails.org/active_storage_overview.html#linking-to-files>).
-- Validation errors on `:photo` must be surfaced through the `_error_messages` partial you wrote in Lab 6. You should not need any additional plumbing for this — the partial already iterates over `object.errors.full_messages`.
-- Important: for the file upload to actually be sent, `form_with` must produce a `multipart/form-data` form. `form_with(model: ...)` does this automatically as soon as it sees a file field, but if you wrote your own form tag manually you would need to pass `multipart: true`. Verify in the rendered HTML (right-click → View Page Source) that the `<form>` tag has `enctype="multipart/form-data"`.
+`bin/rails db:drop db:create db:migrate db:seed` on a fresh database must produce a dataset that demonstrates the authorization rules:
 
-### A.6. Photo on the Pet Show Page
+- At least one admin user.
+- At least one vet user, linked to a `Vet` record that has at least one assigned `Appointment` with at least one `Treatment`.
+- At least one owner-role user, linked to an `Owner` record that has at least one `Pet` with at least one `Appointment`.
+- Enough additional records (a second owner with their own pets, a second vet, appointments belonging to other vets/owners) that the TA can verify your scopes by signing in and confirming they cannot see other users' data.
 
-On the Pet **show** page:
+Passwords must be set through the normal Devise attribute writer, as in Lab 8. `db/seeds.rb` must be rewritten so that `User` rows are created first, and `Owner`/`Vet` rows then receive the linkage via `user:` on creation.
 
-- If the pet has a photo attached, render it at a comfortable size (around 300 px wide) with Bootstrap classes such as `img-fluid rounded`.
-- If no photo is attached, show a neutral placeholder (a Bootstrap-styled `<div>` saying "No photo available" is fine, or a generic silhouette icon — your choice, but be consistent).
+### README
 
-### A.7. Thumbnails on the Pet Index
+The project's `README.md` documents:
 
-The Pet **index** page lists every pet in the system. Loading the original full-resolution photo for each row would be wasteful — a single page could pull megabytes of image data even though each row only displays a 60 px square.
+- That the application now enforces authorization, and a one-paragraph description of the role matrix (what each role can do).
+- The credentials (email + password) of every seeded user, grouped by role.
+- Any deviation from the matrix in this lab that the TA should know about.
 
-Active Storage solves this with **variants**: derived versions of the original blob, produced on demand by the image processor and cached on disk. The first request for a given variant generates the resized image; subsequent requests serve the cached file.
+## Tips on Reading the Pundit Documentation
 
-Add a small thumbnail (around 60 px square) in the first column of each row of the Pets index, using a variant. The relevant section of the guide is *Transforming Images*: <https://guides.rubyonrails.org/active_storage_overview.html#transforming-images>. The transformation you want is one that resizes and crops the image to fill a fixed square — look for a `resize_to_fill` option.
-
-Do **not** link to the original full-size file from the index, only the resized variant.
-
-### A.8. Update Seeds with Sample Photos
-
-Update `db/seeds.rb` so that on a fresh database (`rails db:drop db:create db:migrate db:seed`):
-
-- Store at least three sample images under `db/seeds/pets/` (commit these files to the repository — pick photos with permissive licenses or take them yourself).
-- Attach each of those images to a different pet during seeding. The Active Storage API for attaching a file from disk takes an IO object, a filename, and a content type — read the *Attaching File/IO Objects* section of the guide to find the exact method signature: <https://guides.rubyonrails.org/active_storage_overview.html#attaching-file-io-objects>.
-
-Make sure the seed file is **idempotent enough** that it works on a clean database. You do not need to handle reseeding without dropping.
-
-## Part B — Action Text
-
-Action Text was covered in class, so this part is shorter. The guide is here: <https://guides.rubyonrails.org/action_text_overview.html>.
-
-### B.1. Install
-
-Run the Action Text installer and migrate the database. The installer also adds the necessary JavaScript imports and Trix stylesheet. The relevant section is *Installation*: <https://guides.rubyonrails.org/action_text_overview.html#installation>. Verify in the rendered HTML that the Trix editor styles load.
-
-### B.2. Rich Clinical Notes on Treatment
-
-Replace the plain-text notes on `Treatment` with a rich text attribute called `clinical_notes`. The relevant section of the guide is *Creating Rich Text Content*: <https://guides.rubyonrails.org/action_text_overview.html#creating-rich-text-content>.
-
-- If your `treatments` table has a plain `notes` column from earlier labs, generate a migration to drop it. Action Text data lives in its own polymorphic table, so no column is needed on `treatments` for `clinical_notes`.
-- Update the `Treatment` model to declare the rich text attribute.
-- Update strong parameters in `TreatmentsController` accordingly.
-- Update the Treatment `_form.html.erb` partial to render the rich text editor instead of a plain `text_area`. Wrap it in the standard Bootstrap `mb-3` container with a label.
-- On the Appointment **show** page, render each treatment's `clinical_notes`. Action Text returns safe, pre-rendered HTML — you should call the attribute directly, not wrap it in `simple_format` or `sanitize`. See *Rendering Rich Text Content*: <https://guides.rubyonrails.org/action_text_overview.html#rendering-rich-text-content>.
-
-### B.3. Eager-Load to Avoid an N+1
-
-Loading an appointment with several treatments and rendering each treatment's rich content will, by default, issue one extra query per treatment to fetch its rich text body. Action Text generates a `with_rich_text_<attribute>` named scope for exactly this case — read the *Avoiding N+1 Queries* section of the guide: <https://guides.rubyonrails.org/action_text_overview.html#avoiding-n-1-queries>.
-
-Verify in `log/development.log` that the query count is constant regardless of the number of treatments.
-
-### B.4. Sanitization Check
-
-Action Text sanitizes incoming HTML by default — users cannot inject scripts. You do not need any additional sanitization layer.
-
-Verify this once manually: paste `<script>alert(1)</script>` into the Trix editor of a treatment, save, and confirm on the show page that no alert fires and the script tag does not appear in the rendered HTML.
-
-Note your verification in one or two sentences at the bottom of the README of your Lab 7 repo.
-
-## Part C — Enriched Seeds & README
-
-### C.1. Rich-Text Seeds
-
-In addition to the photo attachments from A.8, update `db/seeds.rb` so that at least a handful of treatments have non-empty `clinical_notes` with some basic formatting (a heading, a bullet list, bold text). You can build the rich content as a small HTML string and assign it directly to the rich text attribute — Action Text accepts and stores it.
-
-### C.2. README
-
-Write a short `README.md` at the root of the project that tells the TA:
-
-- How to set up and run the app (`bundle install`, `bin/rails db:setup`, `bin/rails server`).
-- That **libvips** is required as a system dependency for image variants, with install instructions for at least one OS.
-- The result of your sanitization check from B.4.
+- The README is short. Read it linearly once before writing any code; it will save you more time than skimming and grepping for the right snippet later.
+- Pay particular attention to:
+  - the **Policies** section, including the `headless` predicate methods that don't take a record;
+  - the **Scopes** section — `policy_scope` is what makes per-user `index` actions safe, and is the most common Pundit feature to forget;
+  - the **Ensuring policies and scopes are used** section — the `verify_authorized` / `verify_policy_scoped` after-actions are what make Pundit reliable in a real app;
+  - the **Strong parameters** section, which is how you stop an owner-role user from forging `owner_id` on a pet form.
+- `bin/rails generate pundit:policy <Model>` creates a starter policy file. Read what it generates before editing it. The generated `Scope` class is a thin wrapper — its `resolve` method is where you put your filtering logic.
+- The README's *Manually retrieving policies and scopes* section explains the `policy(record)` and `policy_scope(scope)` helpers available in views — these are how you hide buttons from users who can't use them.
+- If you find yourself writing `if current_user.admin?` inside a controller or a view, you are almost certainly bypassing Pundit. Move the check into a policy method and call it through `authorize` or `policy(...).method?` instead.
 
 ## Deliverables
 
-- Active Storage installed and migrated; libvips available locally and documented in the README.
-- `Pet` declares an optional single attachment named `photo`, with custom validations on content type (JPEG / PNG / WebP) and size (≤ 5 MB).
-- The Pet form uploads a photo, the edit form shows the current one, validation errors render inline, and the form is `multipart/form-data`.
-- The Pet show page displays the full photo (or a placeholder); the Pet index displays a 60 px square variant per row.
-- Action Text installed and migrated.
-- `Treatment` has rich text `clinical_notes`; the form uses the rich text editor; the appointment show page renders the formatted content directly.
-- The appointment show page eager-loads `clinical_notes` and avoids an N+1 on rich text bodies.
-- Seeds attach photos to several pets and rich-text notes to several treatments, and run cleanly on a fresh database.
-- README documents how to run the app, lists libvips as a system dependency, and notes the Trix sanitization check.
-
-# Vet Clinic - Lab 7
-
-## Requirements
-  - Install **libvips** to process de photos:
-  - Ubuntu: `sudo apt install libvips`
-
-## Instal and Config
-  - `bundle install`
-  - `bin/rails db:setup` 
-  - `bin/rails s`
+- All requirements in the *Requirements* section above are satisfied.
+- `Owner` and `Vet` are linked to `User` via `user_id`, with seeds that populate the linkage for the demonstration users.
+- One policy class per resource (`OwnerPolicy`, `PetPolicy`, `VetPolicy`, `AppointmentPolicy`, `TreatmentPolicy`), each with the appropriate predicates, and a `Scope` inner class for every policy whose controller exposes an `index` action.
+- Every non-`index` controller action authorizes through Pundit; every `index` action uses `policy_scope`. Missing calls must raise.
+- `Pundit::NotAuthorizedError` is rescued at the controller level and surfaced through the flash partial from Lab 5.
+- Resource views and the navbar hide controls the current user is not authorized to use.
+- Seeded admin, vet, and owner users — with their domain records linked — documented in the README.
+- A clean `bin/rails db:drop db:create db:migrate db:seed` run on a fresh database.
